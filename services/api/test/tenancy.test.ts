@@ -1276,13 +1276,13 @@ describe("Google sign-in", () => {
     return { state: to.searchParams.get("state")!, nonce: to.searchParams.get("nonce")! };
   }
 
-  function withGoogle(claims: (nonce: string) => Record<string, unknown>) {
+  function withGoogle(claims: (nonce: string) => Record<string, unknown>, extra: Parameters<typeof harness>[0] = {}) {
     const box: { nonce: string; sent?: URLSearchParams } = { nonce: "" };
     const fetch = (async (_url: unknown, init?: RequestInit) => {
       box.sent = init?.body as URLSearchParams;
       return new Response(JSON.stringify({ id_token: idToken(claims(box.nonce)) }), { status: 200 });
     }) as typeof globalThis.fetch;
-    return { h: harness({ google, fetch }), box };
+    return { h: harness({ google, fetch, ...extra }), box };
   }
 
   const good =
@@ -1409,6 +1409,58 @@ describe("Google sign-in", () => {
     expect((await c4.call(`/api/auth/google/callback?code=abc&state=${s4.state}`)).headers.get("location")).toContain(
       "error=google_unverified",
     );
+  });
+
+  it("requires a single-use sign-up code in code mode and checks email verification first", async () => {
+    const emailBox = { email: "first@example.test", verified: true };
+    const { h, box } = withGoogle(
+      (nonce) =>
+        good(emailBox.email, {
+          email_verified: emailBox.verified,
+        })(nonce),
+      { signup: "code" },
+    );
+    const userCount = (email: string) =>
+      h.control.get<{ n: number }>("SELECT COUNT(*) AS n FROM users WHERE email = ?", email)?.n ?? 0;
+
+    // 1. No code -> signup_code redirect and no user row created.
+    const noCodeClient = new Client(h.app);
+    const s1 = await begin(h, noCodeClient);
+    box.nonce = s1.nonce;
+    const r1 = await noCodeClient.call(`/api/auth/google/callback?code=abc&state=${s1.state}`);
+    expect(r1.headers.get("location")).toBe(`${ORIGIN}/#/signin?error=signup_code`);
+    expect((await noCodeClient.call("/api/auth/me")).status).toBe(401);
+    expect(userCount("first@example.test")).toBe(0);
+
+    // 2. Unverified email is rejected with google_unverified before any code check.
+    const code = h.auth.createSignupCode("for first");
+    emailBox.verified = false;
+    const unverifiedClient = new Client(h.app);
+    const s2 = await begin(h, unverifiedClient, `?code=${encodeURIComponent(code)}`);
+    box.nonce = s2.nonce;
+    const r2 = await unverifiedClient.call(`/api/auth/google/callback?code=abc&state=${s2.state}`);
+    expect(r2.headers.get("location")).toBe(`${ORIGIN}/#/signin?error=google_unverified`);
+    expect(userCount("first@example.test")).toBe(0);
+
+    // 3. Valid code signs the verified user in and spends the code.
+    emailBox.verified = true;
+    const validClient = new Client(h.app);
+    const s3 = await begin(h, validClient, `?code=${encodeURIComponent(code)}`);
+    box.nonce = s3.nonce;
+    const r3 = await validClient.call(`/api/auth/google/callback?code=abc&state=${s3.state}`);
+    expect(r3.headers.get("location")).toBe(`${ORIGIN}/#/`);
+    expect((await validClient.call("/api/auth/me")).status).toBe(200);
+    expect(userCount("first@example.test")).toBe(1);
+
+    // 4. Reusing the spent code fails with signup_code and creates no user row.
+    emailBox.email = "second@example.test";
+    const reuseClient = new Client(h.app);
+    const s4 = await begin(h, reuseClient, `?code=${encodeURIComponent(code)}`);
+    box.nonce = s4.nonce;
+    const r4 = await reuseClient.call(`/api/auth/google/callback?code=abc&state=${s4.state}`);
+    expect(r4.headers.get("location")).toBe(`${ORIGIN}/#/signin?error=signup_code`);
+    expect((await reuseClient.call("/api/auth/me")).status).toBe(401);
+    expect(userCount("second@example.test")).toBe(0);
   });
 });
 
