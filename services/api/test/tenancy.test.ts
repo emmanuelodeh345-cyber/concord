@@ -841,6 +841,50 @@ describe("accounts and sessions", () => {
     expect((await h.app.request("/api/auth/config")).headers.get("cache-control")).toBe("no-store");
   });
 
+  describe("CSRF gate matrix by method, Sec-Fetch-Site, and Origin", () => {
+    const parsedOrigin = new URL(ORIGIN);
+    const otherHost = `${parsedOrigin.protocol}//evil.example${parsedOrigin.port ? `:${parsedOrigin.port}` : ""}`;
+    const otherPort = `${parsedOrigin.protocol}//${parsedOrigin.hostname}:${parsedOrigin.port === "9999" ? "8888" : "9999"}`;
+    const otherScheme = `${parsedOrigin.protocol === "https:" ? "http:" : "https:"}//${parsedOrigin.host}`;
+
+    const cases: Array<[label: string, headers: Record<string, string>, blocked: boolean]> = [
+      ["sec-fetch-site=same-origin, no origin", { "sec-fetch-site": "same-origin" }, false],
+      ["sec-fetch-site=same-site, matching origin", { "sec-fetch-site": "same-site", origin: ORIGIN }, true],
+      ["sec-fetch-site=cross-site, matching origin", { "sec-fetch-site": "cross-site", origin: ORIGIN }, true],
+      ["sec-fetch-site=none, matching origin", { "sec-fetch-site": "none", origin: ORIGIN }, true],
+      ["no sec-fetch-site, matching origin", { origin: ORIGIN }, false],
+      ["no sec-fetch-site, origin=null", { origin: "null" }, true],
+      ["no sec-fetch-site, other host", { origin: otherHost }, true],
+      ["no sec-fetch-site, other port", { origin: otherPort }, true],
+      ["no sec-fetch-site, http vs https mismatch", { origin: otherScheme }, true],
+      ["no sec-fetch-site, no origin", {}, true],
+    ];
+
+    const writeMethods = ["POST", "PUT", "PATCH", "DELETE"] as const;
+    const readMethods = ["GET", "HEAD", "OPTIONS"] as const;
+
+    it.each(cases)("%s", async (_label, headers, blocked) => {
+      const h = harness();
+      for (const method of writeMethods) {
+        const res = await h.app.request("/api/auth/signout", { method, headers });
+        if (blocked) {
+          expect(res.status, `${method} should be blocked`).toBe(403);
+        } else {
+          expect(res.status, `${method} should pass CSRF gate`).not.toBe(403);
+        }
+      }
+    });
+
+    it.each(readMethods)("never blocks safe method %s even with cross-site headers", async (method) => {
+      const h = harness();
+      const res = await h.app.request("/api/auth/signout", {
+        method,
+        headers: { "sec-fetch-site": "cross-site", origin: otherHost },
+      });
+      expect(res.status).not.toBe(403);
+    });
+  });
+
   it("checks passwords, hides which emails exist, and slows guessing", async () => {
     const h = harness();
     await new Client(h.app).signUp("ann@example.test", "Ann");
